@@ -1,59 +1,24 @@
 
+# PSReadLine is auto-loaded by interactive pwsh; combine options into a single call
+Set-PSReadLineOption `
+    -HistorySavePath (Join-Path $env:APPDATA 'Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt') `
+    -HistorySaveStyle SaveIncrementally `
+    -PredictionSource HistoryAndPlugin `
+    -PredictionViewStyle ListView
 
-
-# ===== Below: user profile (sh1nyfox/windows-terminal), applied by Hermes on 20261223-114323 =====
-# Load the PSReadLine module
-Import-Module PSReadLine
-
-# Set command history options for older PSReadLine versions
-Set-PSReadLineOption -HistorySavePath (Join-Path $env:APPDATA 'Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt')
-Set-PSReadLineOption -HistorySaveStyle SaveIncrementally
-
-# Enable predictive IntelliSense from history
-Set-PSReadLineOption -PredictionSource HistoryAndPlugin
-
-# (Optional) Set the view style to ListView
-Set-PSReadLineOption -PredictionViewStyle ListView
-
-Invoke-Expression (&starship init powershell)
-
-# Function to run fastfetch, but only once per hour
-function Invoke-FastfetchWithCooldown {
-    # Define the path for the timestamp file in the user's temp directory
-    $timestampFile = Join-Path $env:TEMP "fastfetch_last_run.txt"
-
-    # Default to running fastfetch
-    $shouldRun = $true
-
-    # Check if the timestamp file exists
-    if (Test-Path $timestampFile) {
-        try {
-            # Read the last run timestamp from the file
-            $lastRunString = Get-Content $timestampFile
-            $lastRunTime = [datetime]::Parse($lastRunString, $null, [System.Globalization.DateTimeStyles]::RoundtripKind)
-
-            # If the last run was less than an hour ago, don't run it again
-            if ((Get-Date) - $lastRunTime -lt [TimeSpan]::FromHours(1)) {
-                $shouldRun = $false
-            }
-        } catch {
-            # If there's an error reading or parsing the file, just proceed to run fastfetch
-            # and overwrite the corrupted file.
-            Write-Warning "Could not parse timestamp file. Running fastfetch and resetting timestamp."
-        }
+# Cache starship's full init script to avoid spawning starship.exe twice on every launch
+$__starshipCache = Join-Path $env:LOCALAPPDATA 'starship\init.ps1'
+$__starshipExe = (Get-Command starship -CommandType Application -ErrorAction SilentlyContinue).Source
+if ($__starshipExe) {
+    $__starshipExeTime = (Get-Item -LiteralPath $__starshipExe).LastWriteTimeUtc
+    $__starshipCacheItem = Get-Item -LiteralPath $__starshipCache -ErrorAction SilentlyContinue
+    if (-not $__starshipCacheItem -or $__starshipCacheItem.LastWriteTimeUtc -lt $__starshipExeTime) {
+        $null = New-Item -ItemType Directory -Path (Split-Path $__starshipCache) -Force
+        & $__starshipExe init powershell --print-full-init | Set-Content -LiteralPath $__starshipCache -Encoding UTF8
     }
-
-    if ($shouldRun) {
-        # Run fastfetch
-        fastfetch
-
-        # Update the timestamp file with the current time in a round-trippable format (ISO 8601)
-        (Get-Date).ToString("o") | Set-Content -Path $timestampFile
-    }
+    . $__starshipCache
 }
-
-# Run fastfetch with the hourly cooldown
-Invoke-FastfetchWithCooldown
+Remove-Variable __starshipCache, __starshipExe, __starshipExeTime, __starshipCacheItem -ErrorAction SilentlyContinue
 
 function wc {
     [CmdletBinding()]
@@ -86,24 +51,104 @@ function wc {
 }
 
 # >>> antigravity quota (agy usage) >>>
-# Shows Antigravity quota + reset times on shell start (agy usage --json).
+# Shows Antigravity quota + reset times on shell start (instant cache + background refresh).
 # Skip for one shell: set AGY_NO_QUOTA=1 before launching.
-# Run manually anytime: Invoke-AgyQuota  (alias: agy-quota)
+# Run manually anytime (always live): Invoke-AgyQuota  (alias: agy-quota)
 function Invoke-AgyQuota {
+    param([switch]$UseCache)
+
+    $cacheFile = Join-Path $env:TEMP 'agy_quota_cache.json'
+    $tmpFile = "$cacheFile.tmp"
+    $errFile = "$cacheFile.err"
+
     $agyCmd = Get-Command agy -ErrorAction SilentlyContinue
     if (-not $agyCmd) {
         $candidate = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
-        if (Test-Path $candidate) { $agyCmd = Get-Command -LiteralPath $candidate -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $candidate) { $agyCmd = Get-Command -LiteralPath $candidate -ErrorAction SilentlyContinue }
     }
-    if (-not $agyCmd) { Write-Host 'agy quota: agy not found' -ForegroundColor DarkYellow; return }
 
-    $text = ((& $agyCmd.Source usage --json 2>$null) -join "`n").Trim()
-    $start = $text.IndexOf('{')
-    if ($start -lt 0) { Write-Host 'agy quota: no data (run `agy login` if signed out)' -ForegroundColor DarkYellow; return }
-    try { $j = $text.Substring($start) | ConvertFrom-Json }
-    catch { Write-Host "agy quota: parse error: $($_.Exception.Message)" -ForegroundColor DarkYellow; return }
+    $parseAgyJson = {
+        param([string]$raw)
+        if (-not $raw) { return $null }
+        $start = $raw.IndexOf('{')
+        if ($start -lt 0) { return $null }
+        try { return $raw.Substring($start) | ConvertFrom-Json }
+        catch { return $null }
+    }
 
-    if ($j.status -ne 'SUCCESS') { Write-Host "agy quota: $($j.status)" -ForegroundColor Yellow; return }
+    $startBgRefresh = {
+        if (-not $agyCmd) { return }
+        $tmpItem = Get-Item -LiteralPath $tmpFile -ErrorAction SilentlyContinue
+        if ($tmpItem -and ((Get-Date) - $tmpItem.LastWriteTime).TotalSeconds -lt 10) { return }
+        try {
+            Start-Process -FilePath $agyCmd.Source `
+                -ArgumentList 'usage', '--json' `
+                -RedirectStandardOutput $tmpFile `
+                -RedirectStandardError $errFile `
+                -WindowStyle Hidden | Out-Null
+        }
+        catch { }
+    }
+
+    $j = $null
+    $ageLabel = $null
+
+    if ($UseCache) {
+        # Promote a completed, valid background refresh if present
+        if (Test-Path -LiteralPath $tmpFile) {
+            try {
+                $tmpRaw = Get-Content -LiteralPath $tmpFile -Raw -ErrorAction Stop
+                $tmpJson = & $parseAgyJson $tmpRaw
+                if ($tmpJson -and $tmpJson.status -eq 'SUCCESS') {
+                    Move-Item -LiteralPath $tmpFile -Destination $cacheFile -Force -ErrorAction Stop
+                }
+            }
+            catch {
+                # Still being written or unreadable; leave it for the next shell
+            }
+        }
+
+        if (Test-Path -LiteralPath $cacheFile) {
+            $cacheItem = Get-Item -LiteralPath $cacheFile -ErrorAction SilentlyContinue
+            $raw = Get-Content -LiteralPath $cacheFile -Raw -ErrorAction SilentlyContinue
+            $j = & $parseAgyJson $raw
+            if ($cacheItem) {
+                $age = (Get-Date) - $cacheItem.LastWriteTime
+                if ($age.TotalDays -ge 1) { $ageLabel = '{0}d {1}h ago' -f [int]$age.TotalDays, $age.Hours }
+                elseif ($age.TotalHours -ge 1) { $ageLabel = '{0}h {1}m ago' -f [int]$age.TotalHours, $age.Minutes }
+                elseif ($age.TotalMinutes -ge 1) { $ageLabel = '{0}m ago' -f [int]$age.TotalMinutes }
+                else { $ageLabel = 'just now' }
+            }
+        }
+
+        # Always kick off a non-blocking refresh for the next shell
+        & $startBgRefresh
+
+        if (-not $j) {
+            Write-Host 'Antigravity quota' -ForegroundColor Cyan -NoNewline
+            Write-Host '  (refreshing in background; run agy-quota for live)' -ForegroundColor DarkGray
+            return
+        }
+    }
+    else {
+        if (-not $agyCmd) { Write-Host 'agy quota: agy not found' -ForegroundColor DarkYellow; return }
+        $raw = ((& $agyCmd.Source usage --json 2>$null) -join "`n").Trim()
+        $j = & $parseAgyJson $raw
+        if (-not $j) { Write-Host 'agy quota: no data (run `agy login` if signed out)' -ForegroundColor DarkYellow; return }
+        if ($j.status -eq 'SUCCESS') {
+            try { $raw | Set-Content -LiteralPath $cacheFile -Encoding UTF8 } catch { }
+        }
+    }
+
+    Write-Host 'Antigravity quota' -ForegroundColor Cyan -NoNewline
+    if ($ageLabel) {
+        Write-Host "  (cached $ageLabel)" -ForegroundColor DarkGray
+    }
+    else {
+        Write-Host ''
+    }
+
+    if ($j.status -ne 'SUCCESS') { Write-Host "  agy quota: $($j.status)" -ForegroundColor Yellow; return }
 
     $now = [datetime]::Now
     foreach ($g in $j.command.data.groups) {
@@ -111,7 +156,7 @@ function Invoke-AgyQuota {
             $pct = 100
             if ($null -ne $b.remaining_fraction) { $pct = [math]::Round($b.remaining_fraction * 100) }
             $label = if ($b.window -eq '5h') { '5-hour' } else { $b.window }
-            $verb  = if ($b.window -eq '5h') { 'refills' } else { 'resets' }
+            $verb = if ($b.window -eq '5h') { 'refills' } else { 'resets' }
 
             if ($b.reset_time) {
                 $dt = [datetime]::Parse($b.reset_time)
@@ -120,7 +165,8 @@ function Invoke-AgyQuota {
                 elseif ($span.TotalHours -ge 1) { $rel = '{0}h {1}m' -f [int]$span.TotalHours, $span.Minutes }
                 else { $rel = '{0}m' -f [math]::Max([int]$span.TotalMinutes, 0) }
                 $when = '{0} (in {1})' -f $dt.ToString('dd MMM HH:mm'), $rel
-            } else {
+            }
+            else {
                 $when = 'no window active yet'
             }
 
@@ -138,9 +184,9 @@ Set-Alias agy-quota Invoke-AgyQuota
 
 if ($env:AGY_NO_QUOTA -ne '1' -and $Host.Name -eq 'ConsoleHost') {
     try {
-        Write-Host 'Antigravity quota' -ForegroundColor Cyan
-        Invoke-AgyQuota
-    } catch {
+        Invoke-AgyQuota -UseCache
+    }
+    catch {
         Write-Host "agy quota: $($_.Exception.Message)" -ForegroundColor DarkYellow
     }
 }
@@ -180,10 +226,10 @@ function Invoke-TailscaleStatus {
     $rows = New-Object System.Collections.Generic.List[object]
     if ($j.Self) {
         $rows.Add([pscustomobject]@{
-            Name = '{0} (this device)' -f $j.Self.HostName
-            Online = $true; Ip = $j.Self.TailscaleIPs[0]; Relay = $j.Self.Relay
-            Sort = 0
-        })
+                Name = '{0} (this device)' -f $j.Self.HostName
+                Online = $true; Ip = $j.Self.TailscaleIPs[0]; Relay = $j.Self.Relay
+                Sort = 0
+            })
     }
     $peerList = @()
     if ($null -ne $j.Peer) {
@@ -195,13 +241,13 @@ function Invoke-TailscaleStatus {
         $ls = $null
         if ($p.LastSeen -and $p.LastSeen -notlike '0001-01-01*') { $ls = [datetime]::Parse($p.LastSeen) }
         $rows.Add([pscustomobject]@{
-            Name = [string]$p.HostName
-            Online = [bool]$p.Online
-            Ip = $p.TailscaleIPs[0]
-            Relay = $p.Relay
-            LastSeen = $ls
-            Sort = if ($p.Online) { 1 } else { 2 }
-        })
+                Name     = [string]$p.HostName
+                Online   = [bool]$p.Online
+                Ip       = $p.TailscaleIPs[0]
+                Relay    = $p.Relay
+                LastSeen = $ls
+                Sort     = if ($p.Online) { 1 } else { 2 }
+            })
     }
 
     foreach ($r in ($rows | Sort-Object Sort, Name)) {
