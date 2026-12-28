@@ -2,9 +2,10 @@
 
 A personal Windows PowerShell 7 profile with:
 
-- **PSReadLine** — Predictive IntelliSense from history
-- **Starship** prompt
-- **`wc`** — Word-count helper for files
+- **PSReadLine** — Predictive IntelliSense (history + plugins) in list view, with one
+  history file shared across hosts
+- **Starship** prompt (init script cached, regenerated when starship.exe updates)
+- **`wc`** — Word-count helper for files; accepts wildcards (`wc *.md`)
 - **Antigravity quota** — Shows Google Antigravity (`agy`) quota and reset times
   on shell start (via `agy usage --json`)
 - **Tailscale Tailnet status** — Shows tailnet device names, online/offline status,
@@ -20,20 +21,20 @@ If you don't have Starship prompt installed you can get it from `winget install 
 
 The Antigravity and Tailscale features were created with assistance from my local Hermes Agent, but have been tested thoroughly. No identifying data is held by the scripts, the information is provided directly by calling Antigravity CLI (agy) and Tailscale. 
 
-Antigravity usage is loaded from a cached snapshot taken from your last shell, and will indicate how long ago the information is from. This is to ensure that the shell still loads quickly. Calling the data directly had shell loading time between three and four seconds, this speeds it up to under half a second. The data is pulled from the JSON output from the Antigravity CLI rather than the plain text output to enable caching and custom formatting. 
+Both status blocks load from a cached snapshot taken by your last shell, and indicate how long ago the information is from. A hidden background refresh then runs for the next shell. This keeps the shell loading quickly: calling `agy` directly had shell loading time between three and four seconds, and the cache brings it to under half a second. The data is pulled from the JSON output of each CLI rather than the plain text output to enable caching and custom formatting. If a background Antigravity refresh fails (e.g. you've been signed out), the next shell tells you so rather than silently showing stale data. 
 
-The Tailscale display intentionally omits your account email address, `.ts.net` tailnet domain, and relay node details—showing only each device's Tailscale machine name (from MagicDNS, so renames in the admin portal are picked up automatically), online/offline status, and Tailscale IP. 
+The Tailscale display intentionally omits your account email address, `.ts.net` tailnet domain, and relay node details—showing only each device's Tailscale machine name (from MagicDNS, so renames in the admin portal are picked up automatically), online/offline status, and Tailscale IP. Only that reduced summary is written to the cache file in `%TEMP%`. 
 
-The status blocks are no-ops if the respective CLI is missing, so the profile still loads cleanly before they're installed.
+On shell start, the status blocks stay silent if the respective CLI is missing, so the profile still loads cleanly before they're installed. Running `agy-quota` / `ts-status` manually will tell you if the CLI can't be found.
 
 ## Usage
 
-While I set this up primarily to have the information load when I open a new shell, both can be called independently at any time. Neither replaces the native `agy usage` or `tailscale status` the functions here make use of the JSON outputs to customize the appearance and layout. Invoking `agy-quota` at any time will refresh the cache before the next shell launch. 
+While I set this up primarily to have the information load when I open a new shell, both can be called independently at any time. Neither replaces the native `agy usage` or `tailscale status`; the functions here make use of their JSON outputs to customize the appearance and layout. Invoking `agy-quota` or `ts-status` always fetches live data and refreshes the cache for the next shell launch. 
 
 | Command | What it does |
 |---|---|
 | open a new shell | quota + tailnet status print automatically |
-| `agy-quota` | refresh Antigravity quota display |
-| `ts-status` | refresh Tailscale tailnet display |
+| `agy-quota` | live Antigravity quota display (also refreshes cache) |
+| `ts-status` | live Tailscale tailnet display (also refreshes cache) |
 | `AGY_NO_QUOTA=1` (env) | skip quota display for one shell |
 | `TS_NO_STATUS=1` (env) | skip Tailscale display for one shell |
