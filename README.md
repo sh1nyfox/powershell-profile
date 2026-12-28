@@ -28,7 +28,7 @@ The status blocks are no-ops if the respective CLI is missing, so the profile st
 
 ## Usage
 
-While I set this up primarily to have the information load when I open a new shell, both can be called independently at any time. There's also
+While I set this up primarily to have the information load when I open a new shell, both can be called independently at any time. Neither replaces the native `agy usage` or `tailscale status` the functions here make use of the JSON outputs to customize the appearance and layout. Invoking `agy-quota` at any time will refresh the cache before the next shell launch. 
 
 | Command | What it does |
 |---|---|
