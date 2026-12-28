@@ -193,8 +193,9 @@ if ($env:AGY_NO_QUOTA -ne '1' -and $Host.Name -eq 'ConsoleHost') {
 # <<< antigravity quota (agy usage) <<<
 
 # >>> tailscale tailnet status >>>
-# Shows Tailscale tailnet status (nodes online/offline) on shell start.
-# Data comes from the local tailscaled (fast, no network needed).
+# Shows Tailscale device names, online/offline status, and tailscale IPs on shell start.
+# Reads the live local tailscaled netmap (using MagicDNS machine names from the admin portal)
+# and omits tailnet email, .ts.net domain, and relay node details.
 # Skip for one shell: set TS_NO_STATUS=1 before launching.
 # Run manually anytime: Invoke-TailscaleStatus  (alias: ts-status)
 function Invoke-TailscaleStatus {
@@ -207,28 +208,34 @@ function Invoke-TailscaleStatus {
     try { $j = $text.Substring($start) | ConvertFrom-Json }
     catch { Write-Host "tailscale: parse error: $($_.Exception.Message)" -ForegroundColor DarkYellow; return }
 
-    $tn = $j.CurrentTailnet
-    Write-Host ('Tailscale  {0} ({1})  v{2}' -f $tn.Name, $tn.MagicDNSSuffix, ($j.Version -split '-')[0]) -ForegroundColor Cyan
+    Write-Host 'Tailscale' -ForegroundColor Cyan
     if ($j.BackendState -ne 'Running') {
         Write-Host "  backend state: $($j.BackendState) (expected 'Running')" -ForegroundColor Yellow
     }
 
-    $now = [datetime]::Now
-    $ago = {
-        param($dt)
-        $span = $now - $dt
-        if ($span -lt [timespan]::Zero -or $span.TotalMinutes -lt 1) { return 'just now' }
-        if ($span.TotalDays -ge 1) { return '{0}d {1}h ago' -f [int]$span.TotalDays, $span.Hours }
-        if ($span.TotalHours -ge 1) { return '{0}h ago' -f [int]$span.TotalHours }
-        return '{0}m ago' -f [int]$span.TotalMinutes
+    $getNodeName = {
+        param($node)
+        if (-not [string]::IsNullOrWhiteSpace($node.DNSName)) {
+            $label = ($node.DNSName.Trim().TrimEnd('.') -split '\.')[0]
+            if ($label) { return $label }
+        }
+        return [string]$node.HostName
+    }
+
+    $getPrimaryIp = {
+        param($node)
+        $ips = @($node.TailscaleIPs)
+        if ($ips.Count -gt 0 -and $ips[0]) { return [string]$ips[0] }
+        return ''
     }
 
     $rows = New-Object System.Collections.Generic.List[object]
     if ($j.Self) {
         $rows.Add([pscustomobject]@{
-                Name = '{0} (this device)' -f $j.Self.HostName
-                Online = $true; Ip = $j.Self.TailscaleIPs[0]; Relay = $j.Self.Relay
-                Sort = 0
+                Name   = '{0} (this device)' -f (& $getNodeName $j.Self)
+                Online = if ($null -ne $j.Self.Online) { [bool]$j.Self.Online } else { $j.BackendState -eq 'Running' }
+                Ip     = & $getPrimaryIp $j.Self
+                Sort   = 0
             })
     }
     $peerList = @()
@@ -238,30 +245,31 @@ function Invoke-TailscaleStatus {
         else { $peerList = @($j.Peer.PSObject.Properties | ForEach-Object { $_.Value }) }
     }
     foreach ($p in $peerList) {
-        $ls = $null
-        if ($p.LastSeen -and $p.LastSeen -notlike '0001-01-01*') { $ls = [datetime]::Parse($p.LastSeen) }
         $rows.Add([pscustomobject]@{
-                Name     = [string]$p.HostName
-                Online   = [bool]$p.Online
-                Ip       = $p.TailscaleIPs[0]
-                Relay    = $p.Relay
-                LastSeen = $ls
-                Sort     = if ($p.Online) { 1 } else { 2 }
+                Name   = & $getNodeName $p
+                Online = [bool]$p.Online
+                Ip     = & $getPrimaryIp $p
+                Sort   = if ($p.Online) { 1 } else { 2 }
             })
     }
 
-    foreach ($r in ($rows | Sort-Object Sort, Name)) {
+    $sortedRows = @($rows | Sort-Object Sort, Name)
+    $nameWidth = 26
+    if ($sortedRows.Count -gt 0) {
+        $maxLen = ($sortedRows | ForEach-Object { $_.Name.Length } | Measure-Object -Maximum).Maximum
+        if (($maxLen + 2) -gt $nameWidth) { $nameWidth = $maxLen + 2 }
+    }
+
+    foreach ($r in $sortedRows) {
         Write-Host '  ' -NoNewline
-        Write-Host $r.Name.PadRight(26) -NoNewline
+        Write-Host $r.Name.PadRight($nameWidth) -NoNewline
         if ($r.Online) {
-            $extra = if ($r.Relay) { "via relay $($r.Relay)" } else { 'direct' }
             Write-Host 'online  ' -ForegroundColor Green -NoNewline
-            Write-Host ('{0,-15} {1}' -f $r.Ip, $extra) -ForegroundColor Gray
+            Write-Host $r.Ip -ForegroundColor Gray
         }
         else {
-            $extra = if ($r.LastSeen) { "last seen $(& $ago $r.LastSeen)" } else { 'never seen' }
             Write-Host 'offline ' -ForegroundColor DarkGray -NoNewline
-            Write-Host $extra -ForegroundColor DarkGray
+            Write-Host $r.Ip -ForegroundColor DarkGray
         }
     }
 }

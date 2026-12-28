@@ -7,8 +7,8 @@ A personal Windows PowerShell 7 profile with:
 - **`wc`** — Word-count helper for files
 - **Antigravity quota** — Shows Google Antigravity (`agy`) quota and reset times
   on shell start (via `agy usage --json`)
-- **Tailscale Tailnet status** — Shows tailnet nodes online/offline with IPs and
-  relay status on shell start (via `tailscale status --json`, local IPC — no
+- **Tailscale Tailnet status** — Shows tailnet device names, online/offline status,
+  and Tailscale IPs on shell start (via `tailscale status --json`, local IPC — no
   network call, no identifying info in this file; all data is read at runtime
   from the local `tailscaled`/`agy` daemons)
 
@@ -22,7 +22,7 @@ The Antigravity and Tailscale features were created with assistance from my loca
 
 Antigravity usage is loaded from a cached snapshot taken from your last shell, and will indicate how long ago the information is from. This is to ensure that the shell still loads quickly. Calling the data directly had shell loading time between three and four seconds, this speeds it up to under half a second. The data is pulled from the JSON output from the Antigravity CLI rather than the plain text output to enable caching and custom formatting. 
 
-Be aware that while no identifying information is captured in the script your Tailscale email address will be visible in the shell if there's a chance you'll have eyes on it that aren't your own. Adding an option to hide the Tailscale login information is on my todo list, as is improving the layout. 
+The Tailscale display intentionally omits your account email address, `.ts.net` tailnet domain, and relay node details—showing only each device's Tailscale machine name (from MagicDNS, so renames in the admin portal are picked up automatically), online/offline status, and Tailscale IP. 
 
 The status blocks are no-ops if the respective CLI is missing, so the profile still loads cleanly before they're installed.
 
