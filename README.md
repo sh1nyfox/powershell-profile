@@ -13,6 +13,8 @@ A personal Windows PowerShell 7 profile with:
   network call, no identifying info in this file; all data is read at runtime
   from the local `tailscaled`/`agy` daemons)
 
+![PowerShell profile screenshot](screenshot.jpg)
+
 ## Install
 
 You'll need to have a PowerShell profile already set up to copy this code into. 
