@@ -6,19 +6,42 @@ Set-PSReadLineOption `
     -PredictionSource HistoryAndPlugin `
     -PredictionViewStyle ListView
 
-# Cache starship's full init script to avoid spawning starship.exe twice on every launch
+# Cache starship's full init script (with continuation prompt baked in) to avoid spawning
+# starship.exe at all during shell startup. Regenerates when starship.exe, starship.toml,
+# or this profile is updated.
 $__starshipCache = Join-Path $env:LOCALAPPDATA 'starship\init.ps1'
-$__starshipExe = (Get-Command starship -CommandType Application -ErrorAction SilentlyContinue).Source
+$__starshipExe = Join-Path $env:ProgramFiles 'starship\bin\starship.exe'
+if (-not [System.IO.File]::Exists($__starshipExe)) {
+    $__starshipExe = (Get-Command starship -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+}
 if ($__starshipExe) {
-    $__starshipExeTime = (Get-Item -LiteralPath $__starshipExe).LastWriteTimeUtc
-    $__starshipCacheItem = Get-Item -LiteralPath $__starshipCache -ErrorAction SilentlyContinue
-    if (-not $__starshipCacheItem -or $__starshipCacheItem.LastWriteTimeUtc -lt $__starshipExeTime) {
-        $null = New-Item -ItemType Directory -Path (Split-Path $__starshipCache) -Force
-        & $__starshipExe init powershell --print-full-init | Set-Content -LiteralPath $__starshipCache -Encoding UTF8
+    $__starshipSrcTime = [System.IO.File]::GetLastWriteTimeUtc($__starshipExe)
+    $__starshipCfg = if ($env:STARSHIP_CONFIG) { $env:STARSHIP_CONFIG } else { Join-Path $HOME '.config\starship.toml' }
+    if ([System.IO.File]::Exists($__starshipCfg)) {
+        $__cfgTime = [System.IO.File]::GetLastWriteTimeUtc($__starshipCfg)
+        if ($__cfgTime -gt $__starshipSrcTime) { $__starshipSrcTime = $__cfgTime }
+    }
+    if ($PSCommandPath -and [System.IO.File]::Exists($PSCommandPath)) {
+        $__profTime = [System.IO.File]::GetLastWriteTimeUtc($PSCommandPath)
+        if ($__profTime -gt $__starshipSrcTime) { $__starshipSrcTime = $__profTime }
+    }
+    $__starshipCacheInfo = [System.IO.FileInfo]::new($__starshipCache)
+    if (-not $__starshipCacheInfo.Exists -or $__starshipCacheInfo.LastWriteTimeUtc -lt $__starshipSrcTime) {
+        $null = [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($__starshipCache))
+        $__starshipInit = (& $__starshipExe init powershell --print-full-init) -join "`n"
+        $__prevTerm = $env:TERM
+        if ($__prevTerm -eq 'dumb') { $env:TERM = $null }
+        try { $__cont = (& $__starshipExe prompt --continuation) -join "`n" }
+        finally { $env:TERM = $__prevTerm }
+        if ($__cont -and $__cont -notlike 'Starship disabled*') {
+            $__escaped = $__cont.Replace("'", "''")
+            $__starshipInit = $__starshipInit -replace '(?s)Set-PSReadLineOption -ContinuationPrompt \(\s*Invoke-Native\b[^)]*"--continuation"\s*\)\s*\)', "Set-PSReadLineOption -ContinuationPrompt '$__escaped'"
+        }
+        [System.IO.File]::WriteAllText($__starshipCache, $__starshipInit, [System.Text.UTF8Encoding]::new($false))
     }
     . $__starshipCache
 }
-Remove-Variable __starshipCache, __starshipExe, __starshipExeTime, __starshipCacheItem -ErrorAction SilentlyContinue
+Remove-Variable __starshipCache, __starshipExe, __starshipSrcTime, __starshipCfg, __cfgTime, __profTime, __starshipCacheInfo, __starshipInit, __prevTerm, __cont, __escaped -ErrorAction SilentlyContinue
 
 # Word count for one or more files. Accepts wildcards (wc *.md) and literal paths.
 function wc {
@@ -75,26 +98,65 @@ function Write-SectionHeader {
     if ($Note) { Write-Host "  ($Note)" -ForegroundColor DarkGray } else { Write-Host '' }
 }
 
+function Find-CliExe {
+    param([string]$Name, [string[]]$KnownPaths)
+    foreach ($p in $KnownPaths) {
+        if ($p -and [System.IO.File]::Exists($p)) { return $p }
+    }
+    (Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+}
+
 function Get-CliCachePath {
     param([string]$Name)
     Join-Path $env:TEMP "${Name}_cache.json"
 }
 
 function Save-CliJsonCache {
-    param([string]$Name, $Data, [datetime]$Timestamp = (Get-Date))
+    param([string]$Name, $Data, [datetime]$Timestamp = [datetime]::Now)
     try {
         $file = Get-CliCachePath $Name
-        $Data | ConvertTo-Json -Depth 10 -Compress | Set-Content -LiteralPath $file -Encoding UTF8 -ErrorAction Stop
-        (Get-Item -LiteralPath $file).LastWriteTime = $Timestamp
+        $jsonText = $Data | ConvertTo-Json -Depth 10 -Compress
+        [System.IO.File]::WriteAllText($file, $jsonText, [System.Text.UTF8Encoding]::new($false))
+        [System.IO.File]::SetLastWriteTime($file, $Timestamp)
     }
     catch { }
 }
 
-# Instant cached read + non-blocking background refresh, so shell start never waits on a CLI.
+$global:__deferredCliRefreshes = [System.Collections.Generic.List[hashtable]]::new()
+$global:__deferredCliRefreshRegistered = $false
+
+function Register-DeferredCliRefresh {
+    param([string]$Exe, [string[]]$ArgumentList, [string]$TmpFile, [string]$ErrFile)
+    $global:__deferredCliRefreshes.Add(@{
+        Exe          = $Exe
+        ArgumentList = $ArgumentList
+        TmpFile      = $TmpFile
+        ErrFile      = $ErrFile
+    })
+    if (-not $global:__deferredCliRefreshRegistered) {
+        $global:__deferredCliRefreshRegistered = $true
+        $null = Register-EngineEvent -SourceIdentifier PowerShell.OnIdle -SupportEvent -MaxTriggerCount 1 -Action {
+            foreach ($item in $global:__deferredCliRefreshes) {
+                try {
+                    Start-Process -FilePath $item.Exe -ArgumentList $item.ArgumentList `
+                        -RedirectStandardOutput $item.TmpFile `
+                        -RedirectStandardError $item.ErrFile `
+                        -WindowStyle Hidden
+                }
+                catch { }
+            }
+            $global:__deferredCliRefreshes.Clear()
+            $global:__deferredCliRefreshRegistered = $false
+        }
+    }
+}
+
+# Instant cached read + deferred background refresh, so shell start never waits on a CLI.
 #  1. If the previous background run finished with valid JSON, promote it into the cache
-#     (optionally reduced by -Transform). Valid-but-failed output is returned as .Failure.
-#  2. Read the cache and its age.
-#  3. Start a hidden refresh for the next shell (throttled to one per 10s).
+#     (optionally reduced by -Transform) and reuse it directly without re-reading disk.
+#     Valid-but-failed output is returned as .Failure.
+#  2. Otherwise read the cache and its age.
+#  3. Queue a hidden refresh on PowerShell.OnIdle for the next shell (throttled to one per 10s).
 # Returns [pscustomobject]@{ Data; Age; Failure }.
 function Get-CliJsonCache {
     param(
@@ -107,16 +169,22 @@ function Get-CliJsonCache {
 
     $cacheFile = Get-CliCachePath $Name
     $tmpFile = "$cacheFile.tmp"
+    $data = $null
+    $age = $null
     $failure = $null
+    $now = [datetime]::Now
 
-    $tmpItem = Get-Item -LiteralPath $tmpFile -ErrorAction SilentlyContinue
-    if ($tmpItem) {
+    $tmpInfo = [System.IO.FileInfo]::new($tmpFile)
+    if ($tmpInfo.Exists) {
         try {
-            $json = ConvertFrom-CliJson (Get-Content -LiteralPath $tmpFile -Raw -ErrorAction Stop)
+            $json = ConvertFrom-CliJson ([System.IO.File]::ReadAllText($tmpFile))
             if ($json -and (& $IsValid $json)) {
                 if ($Transform) { $json = & $Transform $json }
-                Save-CliJsonCache -Name $Name -Data $json -Timestamp $tmpItem.LastWriteTime
-                Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+                $tmpTime = $tmpInfo.LastWriteTime
+                Save-CliJsonCache -Name $Name -Data $json -Timestamp $tmpTime
+                [System.IO.File]::Delete($tmpFile)
+                $data = $json
+                $age = $now - $tmpTime
             }
             elseif ($json) {
                 $failure = $json
@@ -127,24 +195,21 @@ function Get-CliJsonCache {
         }
     }
 
-    $data = $null
-    $age = $null
-    $cacheItem = Get-Item -LiteralPath $cacheFile -ErrorAction SilentlyContinue
-    if ($cacheItem) {
-        $data = ConvertFrom-CliJson (Get-Content -LiteralPath $cacheFile -Raw -ErrorAction SilentlyContinue)
-        $age = (Get-Date) - $cacheItem.LastWriteTime
+    if ($null -eq $data) {
+        $cacheInfo = [System.IO.FileInfo]::new($cacheFile)
+        if ($cacheInfo.Exists) {
+            try {
+                $data = ConvertFrom-CliJson ([System.IO.File]::ReadAllText($cacheFile))
+                $age = $now - $cacheInfo.LastWriteTime
+            }
+            catch { }
+        }
     }
 
     if ($Exe) {
-        $tmpItem = Get-Item -LiteralPath $tmpFile -ErrorAction SilentlyContinue
-        if (-not $tmpItem -or ((Get-Date) - $tmpItem.LastWriteTime).TotalSeconds -ge 10) {
-            try {
-                Start-Process -FilePath $Exe -ArgumentList $ArgumentList `
-                    -RedirectStandardOutput $tmpFile `
-                    -RedirectStandardError "$cacheFile.err" `
-                    -WindowStyle Hidden
-            }
-            catch { }
+        $tmpInfo.Refresh()
+        if (-not $tmpInfo.Exists -or ($now - $tmpInfo.LastWriteTime).TotalSeconds -ge 10) {
+            Register-DeferredCliRefresh -Exe $Exe -ArgumentList $ArgumentList -TmpFile $tmpFile -ErrFile "$cacheFile.err"
         }
     }
 
@@ -159,11 +224,7 @@ function Get-CliJsonCache {
 function Invoke-AgyQuota {
     param([switch]$UseCache)
 
-    $agy = (Get-Command agy -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-    if (-not $agy) {
-        $candidate = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
-        if (Test-Path -LiteralPath $candidate) { $agy = $candidate }
-    }
+    $agy = Find-CliExe 'agy' @((Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'))
 
     $note = $null
     $failure = $null
@@ -197,8 +258,16 @@ function Invoke-AgyQuota {
     }
     if ($j.status -ne 'SUCCESS') { Write-Host "  agy quota: $($j.status)" -ForegroundColor Yellow; return }
 
-    foreach ($g in $j.command.data.groups) {
-        foreach ($b in $g.buckets) {
+    $groups = @($j.command.data.groups | ForEach-Object {
+        [pscustomobject]@{
+            Name    = $_.name -replace '\s+and\s+GPT\b', ''
+            Buckets = $_.buckets
+        }
+    })
+    $nameWidth = [math]::Max(15, [int](($groups.Name | Measure-Object -Property Length -Maximum).Maximum) + 2)
+
+    foreach ($g in $groups) {
+        foreach ($b in $g.Buckets) {
             $pct = if ($null -ne $b.remaining_fraction) { [math]::Round($b.remaining_fraction * 100) } else { 100 }
             if ($b.window -eq '5h') { $label = '5-hour'; $verb = 'refills' }
             else { $label = $b.window; $verb = 'resets' }
@@ -208,14 +277,14 @@ function Invoke-AgyQuota {
                 # that and an ISO string without depending on the current culture.
                 $dt = [datetime]$b.reset_time
                 if ($dt.Kind -eq [DateTimeKind]::Utc) { $dt = $dt.ToLocalTime() }
-                $when = '{0} (in {1})' -f $dt.ToString('dd MMM HH:mm'), (Format-Span ($dt - [datetime]::Now))
+                $when = $dt.ToString('dd MMM HH:mm')
             }
             else {
                 $when = 'no window active yet'
             }
 
             $color = if ($pct -ge 50) { 'Green' } elseif ($pct -ge 15) { 'Yellow' } else { 'Red' }
-            Write-Host ('  {0}{1,-7} {2,4}%  {3}' -f $g.name.PadRight(23), $label, $pct, $verb) -NoNewline
+            Write-Host ('  {0}{1,-7} {2,4}%  {3}' -f $g.Name.PadRight($nameWidth), $label, $pct, $verb) -NoNewline
             Write-Host "  $when" -ForegroundColor $color
         }
     }
@@ -260,7 +329,7 @@ function ConvertTo-TailscaleSummary {
 function Invoke-TailscaleStatus {
     param([switch]$UseCache)
 
-    $ts = (Get-Command tailscale -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    $ts = Find-CliExe 'tailscale' @((Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'))
 
     $note = $null
     if ($UseCache) {
